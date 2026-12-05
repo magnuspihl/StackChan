@@ -623,10 +623,10 @@ index 0d73851..192f411 100644
                         "Create a reminder. Duration is in seconds. Message is what to say when time is up. Set repeat "
 diff --git a/firmware/main/hal/kit_serial_config.cpp b/firmware/main/hal/kit_serial_config.cpp
 new file mode 100644
-index 0000000..f20b8cf
+index 0000000..dab181a
 --- /dev/null
 +++ b/firmware/main/hal/kit_serial_config.cpp
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,550 @@
 +/*
 + * Kit: settings over USB, for the web flasher.
 + *
@@ -865,30 +865,42 @@ index 0000000..f20b8cf
 +
 +void HandleTestLlm(const kit_api::Settings& s)
 +{
-+    cJSON* request = cJSON_CreateObject();
++    // Claude goes through its own API (as in the agent), which also counts its
++    // thinking in max_tokens; the OpenAI-style chat/completions otherwise.
++    const bool claude = kit_api::IsClaude(s.llm);
++    cJSON* request    = cJSON_CreateObject();
 +    cJSON_AddStringToObject(request, "model", s.llm.model.c_str());
-+    cJSON_AddNumberToObject(request, "max_tokens", 60);
++    cJSON_AddNumberToObject(request, "max_tokens", claude ? 1024 : 60);
 +    cJSON* messages = cJSON_AddArrayToObject(request, "messages");
 +    cJSON* message  = cJSON_CreateObject();
 +    cJSON_AddStringToObject(message, "role", "user");
 +    cJSON_AddStringToObject(message, "content", "Say hello in one short, friendly sentence.");
 +    cJSON_AddItemToArray(messages, message);
-+    char* printed = cJSON_PrintUnformatted(request);
-+    std::string body = printed ? printed : "";
-+    cJSON_free(printed);
-+    cJSON_Delete(request);
 +
-+    const int64_t t0              = esp_timer_get_time();
-+    const kit_api::Result result = kit_api::PostJson(s.llm, "/chat/completions", std::move(body), 60000);
++    const int64_t t0 = esp_timer_get_time();
++    kit_api::Result result;
++    if (claude) {
++        result = kit_api::CreateMessage(s.llm, request, 60000);
++    } else {
++        char* printed    = cJSON_PrintUnformatted(request);
++        std::string body = printed ? printed : "";
++        cJSON_free(printed);
++        result = kit_api::PostJson(s.llm, "/chat/completions", std::move(body), 60000);
++    }
++    cJSON_Delete(request);
 +    if (!result.ok()) {
 +        ReplyResultError(result);
 +        return;
 +    }
 +    std::string text;
 +    if (cJSON* root = cJSON_Parse(result.body.c_str())) {
-+        cJSON* first   = cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0);
-+        cJSON* content = cJSON_GetObjectItem(cJSON_GetObjectItem(first, "message"), "content");
-+        if (cJSON_IsString(content)) text = content->valuestring;
++        if (claude) {
++            text = kit_api::MessageText(root);
++        } else {
++            cJSON* first   = cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0);
++            cJSON* content = cJSON_GetObjectItem(cJSON_GetObjectItem(first, "message"), "content");
++            if (cJSON_IsString(content)) text = content->valuestring;
++        }
 +        cJSON_Delete(root);
 +    }
 +    if (text.empty()) {

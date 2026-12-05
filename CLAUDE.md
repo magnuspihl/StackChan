@@ -31,6 +31,7 @@ Two modes, chosen at firmware build time:
 - **Settings keys**: `kKeys[]` in `kit_serial_config.cpp`, `kit_api::LoadSettings()`, and `PLAIN_KEYS`/`SECRET_KEYS` in `app.js` must agree. Secret keys (`*_key`) are never sent back; `info` only reports whether each is set.
 - The TTS endpoint must return raw 24 kHz 16-bit mono PCM for `response_format: "pcm"` (OpenAI-style).
 - The firmware sends `max_tokens` in its chat requests (`local_agent_protocol.cc`, and the LLM test in `kit_serial_config.cpp`). Newer OpenAI models reject that with `unsupported_parameter` and ask for `max_completion_tokens`; `gpt-4.1-mini` accepts it.
+- **Claude uses its own API.** When the LLM base URL contains `anthropic.com`, the agent (`ChatClaude`) and the LLM test call `POST /messages` via `kit_api::CreateMessage` (`x-api-key`, `anthropic-version: 2026-10-21`, effort `low`, a server-side fallback on models that have one) instead of `/chat/completions`. The history then holds Claude-format messages. Thinking blocks are passed back unchanged within a turn but stripped once the turn is finished, because the history is later trimmed and its photos replaced, and Claude rejects thinking blocks whose earlier history was edited. Keep that invariant if you change how history is stored.
 
 ## The USB settings protocol (talking to the robot directly)
 

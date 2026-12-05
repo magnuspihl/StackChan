@@ -9,7 +9,7 @@ const FLASH_SIZE = 16 * 1024 * 1024; // StackChan (CoreS3): 16 MB
 
 const AI_PRESETS = {
   openai: { llm_url: "https://api.openai.com/v1", llm_model: "gpt-4.1-mini" },
-  anthropic: { llm_url: "https://api.anthropic.com/v1", llm_model: "claude-haiku-5-5" },
+  anthropic: { llm_url: "https://api.anthropic.com/v1", llm_model: "claude-sonnet-5-5" },
   custom: null, // keep whatever is in the fields
 };
 const SPEECH_PRESETS = {
@@ -343,6 +343,10 @@ function showCurrent(info) {
   $("boot_ai").checked = !!info.boot_ai;
   // Show stored values; empty means the firmware's default is in use.
   for (const key of PLAIN_KEYS) if (s[key]) $(key).value = s[key];
+  // The AI choice follows the stored address, so it never says Claude next to OpenAI's URL.
+  const llm = $("llm_url").value;
+  $("ai-preset").value = Object.keys(AI_PRESETS).find((p) => AI_PRESETS[p] && AI_PRESETS[p].llm_url === llm) || "custom";
+  updateSameKey();
   forgetVoices();
   log("Read the robot's settings.");
 }

@@ -133,7 +133,8 @@
         <div><label for="llm_key">API key</label><input id="llm_key" type="password" autocomplete="off"></div>
         <div><label for="llm_model">Model</label><input id="llm_model"></div>
       </div>
-      <p class="muted">Needs tool calling and image input (for the camera).</p>
+      <p class="muted">Needs tool calling and image input (for the camera). With Anthropic's address the robot uses
+        Claude's own API, set for quick replies; <code>claude-haiku-5-5</code> is faster and cheaper still.</p>
       <div class="buttons"><button class="secondary" id="test-llm">Test</button></div>
       <p id="test-llm-result" class="status"></p>
     </fieldset>

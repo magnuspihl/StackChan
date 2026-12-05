@@ -52,6 +52,9 @@ Things to know:
 - **What you say goes to the providers you pick**: your voice to speech-to-text,
   the conversation and any photos you ask for to the AI, its replies to the
   voice service.
+- **Claude** is called through its own API (not the OpenAI-compatible one),
+  with thinking turned down so replies start sooner. The flasher's Claude
+  choice fills in Claude Sonnet 5.5; Claude Haiku 5.5 is faster and cheaper.
 - The voice service must return raw 24 kHz audio (`response_format: "pcm"`),
   as OpenAI does. To keep speech on your own machine (Danish or English, NVIDIA GPU), see [speech/](speech/).
 - To build the firmware yourself: `./firmware/build.sh` (Docker, ~10 minutes),

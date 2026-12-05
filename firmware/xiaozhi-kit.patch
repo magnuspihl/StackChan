@@ -191,10 +191,10 @@ index 9e73014..03e8573 100644
  class Theme {
 diff --git a/main/protocols/kit_api.cc b/main/protocols/kit_api.cc
 new file mode 100644
-index 0000000..c019773
+index 0000000..05337e7
 --- /dev/null
 +++ b/main/protocols/kit_api.cc
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,262 @@
 +#include "kit_api.h"
 +
 +#include <sdkconfig.h>
@@ -208,7 +208,9 @@ index 0000000..c019773
 +#include <cJSON.h>
 +#include <esp_log.h>
 +
++#include <cstring>
 +#include <memory>
++#include <mutex>
 +
 +#define TAG "KitApi"
 +
@@ -353,23 +355,125 @@ index 0000000..c019773
 +    return result;
 +}
 +
++namespace {
++
++constexpr const char* kClaudeApiVersion = "2026-10-21";
++constexpr const char* kClaudeEffort = "low";
++constexpr const char* kClaudeFallbackBeta = "server-side-fallback-2026-07-01";
++// Models with a server-side fallback: Anthropic retries some declined requests
++// ("cyber", "frontier_llm") on another model instead of returning a refusal.
++constexpr const char* kClaudeFallbackModels[] = {
++    "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1", "claude-fable-5-2",
++};
++
++bool HasFallback(const std::string& model) {
++    for (const char* m : kClaudeFallbackModels) {
++        if (model == m) return true;
++    }
++    return false;
++}
++
++// The last model that rejected effort or fallbacks, so later requests skip them
++// instead of failing once each time. Agent and flasher tests run on different tasks.
++std::mutex claude_mutex;
++std::string model_without_effort;
++std::string model_without_fallback;
++
++Result PostMessage(const Endpoint& endpoint, cJSON* request, int timeout_ms) {
++    char* printed = cJSON_PrintUnformatted(request);
++    std::string body = printed ? printed : "";
++    cJSON_free(printed);
++
++    const std::string url = JoinUrl(endpoint.base_url, "/messages");
++    auto http = NewRequest(timeout_ms);
++    http->SetHeader("Content-Type", "application/json");
++    if (!endpoint.key.empty()) http->SetHeader("x-api-key", endpoint.key);
++    http->SetHeader("anthropic-version", kClaudeApiVersion);
++    if (cJSON_HasObjectItem(request, "fallbacks")) http->SetHeader("anthropic-beta", kClaudeFallbackBeta);
++    http->SetContent(std::move(body));
++    Result result;
++    if (!Send(*http, "POST", url, result)) return result;
++    return Finish(std::move(http), url, result);
++}
++
++}  // namespace
++
++bool IsClaude(const Endpoint& endpoint) {
++    return endpoint.base_url.find("anthropic.com") != std::string::npos;
++}
++
++Result CreateMessage(const Endpoint& endpoint, cJSON* request, int timeout_ms) {
++    bool effort, fallback;
++    {
++        std::lock_guard<std::mutex> lock(claude_mutex);
++        effort = endpoint.model != model_without_effort;
++        fallback = HasFallback(endpoint.model) && endpoint.model != model_without_fallback;
++    }
++    if (effort) {
++        cJSON* output_config = cJSON_AddObjectToObject(request, "output_config");
++        cJSON_AddStringToObject(output_config, "effort", kClaudeEffort);
++    }
++    if (fallback) cJSON_AddStringToObject(request, "fallbacks", "default");
++
++    Result result = PostMessage(endpoint, request, timeout_ms);
++    if (result.status != 400) return result;
++    // Older models have no effort setting, and fallbacks are model-specific:
++    // drop what the error names, remember it for this model, and try once more.
++    bool dropped = false;
++    {
++        std::lock_guard<std::mutex> lock(claude_mutex);
++        if (effort && (result.body.find("effort") != std::string::npos ||
++                       result.body.find("output_config") != std::string::npos)) {
++            cJSON_DeleteItemFromObject(request, "output_config");
++            model_without_effort = endpoint.model;
++            dropped = true;
++        }
++        if (fallback && result.body.find("fallback") != std::string::npos) {
++            cJSON_DeleteItemFromObject(request, "fallbacks");
++            model_without_fallback = endpoint.model;
++            dropped = true;
++        }
++    }
++    if (!dropped) return result;
++    ESP_LOGW(TAG, "%s rejected a setting (%s); sending without it", endpoint.model.c_str(),
++             result.body.substr(0, 200).c_str());
++    return PostMessage(endpoint, request, timeout_ms);
++}
++
++std::string MessageText(cJSON* response) {
++    std::string text;
++    cJSON* block = nullptr;
++    cJSON_ArrayForEach(block, cJSON_GetObjectItem(response, "content")) {
++        cJSON* type = cJSON_GetObjectItem(block, "type");
++        cJSON* value = cJSON_GetObjectItem(block, "text");
++        if (cJSON_IsString(type) && strcmp(type->valuestring, "text") == 0 && cJSON_IsString(value)) {
++            if (!text.empty()) text += ' ';
++            text += value->valuestring;
++        }
++    }
++    return text;
++}
++
 +}  // namespace kit_api
 +
 +#endif  // CONFIG_KIT_LOCAL_AGENT
 diff --git a/main/protocols/kit_api.h b/main/protocols/kit_api.h
 new file mode 100644
-index 0000000..12a45d2
+index 0000000..42ee1cd
 --- /dev/null
 +++ b/main/protocols/kit_api.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,72 @@
 +#ifndef KIT_API_H
 +#define KIT_API_H
 +
 +// Kit: the OpenAI-style HTTP calls the on-device agent makes (chat, speech-to-
-+// text, text-to-speech), shared by the agent and the web flasher's tests.
++// text, text-to-speech), shared by the agent and the web flasher's tests. Chat
++// with Claude goes through Claude's own API instead (CreateMessage).
 +
 +#include <functional>
 +#include <string>
++
++struct cJSON;
 +
 +namespace kit_api {
 +
@@ -413,15 +517,30 @@ index 0000000..12a45d2
 +Result StreamSpeech(const Endpoint& endpoint, const std::string& voice, const std::string& text,
 +                    int timeout_ms, const std::function<bool(const char* data, int len)>& on_data);
 +
++// Claude's own API (Messages). Used for the chat instead of chat/completions when
++// the AI address is Anthropic's (https://api.anthropic.com/v1): only there can
++// the robot turn the model's thinking down, so replies start sooner.
++bool IsClaude(const Endpoint& endpoint);
++
++// POST /messages with the request (model, max_tokens, messages, ...). Adds the
++// thinking effort ("low": no thinking on most simple requests) and, on models
++// that have one, Anthropic's server-side fallback for declined requests. If the
++// model rejects either, it is dropped (for later requests to that model too)
++// and the request sent once more.
++Result CreateMessage(const Endpoint& endpoint, cJSON* request, int timeout_ms);
++
++// The text of a Messages response: its "text" blocks, joined.
++std::string MessageText(cJSON* response);
++
 +}  // namespace kit_api
 +
 +#endif  // KIT_API_H
 diff --git a/main/protocols/local_agent_protocol.cc b/main/protocols/local_agent_protocol.cc
 new file mode 100644
-index 0000000..057d1f2
+index 0000000..a094cbb
 --- /dev/null
 +++ b/main/protocols/local_agent_protocol.cc
-@@ -0,0 +1,870 @@
+@@ -0,0 +1,1077 @@
 +#include "local_agent_protocol.h"
 +
 +#include <sdkconfig.h>
@@ -473,6 +592,8 @@ index 0000000..057d1f2
 +
 +// Model -> tool -> model rounds per user turn.
 +constexpr int kMaxToolRounds = 4;
++// Claude counts its thinking in max_tokens: room for that and a short reply.
++constexpr int kClaudeMaxTokens = 2048;
 +// Device MCP tools the model doesn't get: firmware/asset updates, reboots and
 +// Wi-Fi changes. The camera's own tool uploads to a vision server; we have our
 +// own take_photo that hands the picture to the model directly.
@@ -567,11 +688,14 @@ index 0000000..057d1f2
 +    const char* no_brain;
 +    const char* goodnight;
 +    const char* done;
++    const char* declined;  // the model refused to answer
 +};
 +constexpr FixedLines kEnglishLines = {"Oops, I can't reach my brain right now. Try again in a moment.",
-+                                      "\xF0\x9F\x99\x82 Goodnight!", "\xF0\x9F\x99\x82 Done."};
++                                      "\xF0\x9F\x99\x82 Goodnight!", "\xF0\x9F\x99\x82 Done.",
++                                      "\xF0\x9F\xA4\x94 I'd rather not answer that one."};
 +constexpr FixedLines kDanishLines = {"Ups, jeg kan ikke få fat i min hjerne lige nu. Prøv igen om lidt.",
-+                                     "\xF0\x9F\x99\x82 Godnat!", "\xF0\x9F\x99\x82 Klaret."};
++                                     "\xF0\x9F\x99\x82 Godnat!", "\xF0\x9F\x99\x82 Klaret.",
++                                     "\xF0\x9F\xA4\x94 Det vil jeg helst ikke svare på."};
 +const FixedLines& Lines(bool danish) { return danish ? kDanishLines : kEnglishLines; }
 +
 +// The reply's leading emoji drives the face, like the voice server's emoji map.
@@ -667,6 +791,55 @@ index 0000000..057d1f2
 +    const auto first = s.find_first_not_of(" \t\r\n");
 +    const auto last = s.find_last_not_of(" \t\r\n");
 +    return first == std::string::npos ? "" : s.substr(first, last - first + 1);
++}
++
++bool HasType(cJSON* block, const char* type) {
++    cJSON* t = cJSON_GetObjectItem(block, "type");
++    return cJSON_IsString(t) && strcmp(t->valuestring, type) == 0;
++}
++
++std::string PrintJson(cJSON* json) {
++    char* printed = cJSON_PrintUnformatted(json);
++    std::string result = printed ? printed : "";
++    cJSON_free(printed);
++    return result;
++}
++
++// Claude history: a stored message with its photos (inside tool results)
++// replaced by a note, so each photo is sent only once.
++std::string ClaudeWithoutPhotos(const std::string& message) {
++    cJSON* root = cJSON_Parse(message.c_str());
++    if (!root) return message;
++    cJSON* block = nullptr;
++    cJSON_ArrayForEach(block, cJSON_GetObjectItem(root, "content")) {
++        cJSON* parts = cJSON_GetObjectItem(block, "content");
++        for (int i = 0; cJSON_IsArray(parts) && i < cJSON_GetArraySize(parts); i++) {
++            if (!HasType(cJSON_GetArrayItem(parts, i), "image")) continue;
++            cJSON* note = cJSON_CreateObject();
++            cJSON_AddStringToObject(note, "type", "text");
++            cJSON_AddStringToObject(note, "text", kPhotoPlaceholder);
++            cJSON_ReplaceItemInArray(parts, i, note);
++        }
++    }
++    std::string result = PrintJson(root);
++    cJSON_Delete(root);
++    return result.empty() ? message : result;
++}
++
++// Claude history: an assistant message without its thinking blocks. Finished
++// turns are stored like this. The API refuses thinking blocks once anything
++// before them has changed, and this history gets trimmed and its photos replaced.
++std::string ClaudeWithoutThinking(const std::string& message) {
++    cJSON* root = cJSON_Parse(message.c_str());
++    if (!root) return message;
++    cJSON* content = cJSON_GetObjectItem(root, "content");
++    for (int i = cJSON_GetArraySize(content) - 1; cJSON_IsArray(content) && i >= 0; i--) {
++        cJSON* block = cJSON_GetArrayItem(content, i);
++        if (HasType(block, "thinking") || HasType(block, "redacted_thinking")) cJSON_DeleteItemFromArray(content, i);
++    }
++    std::string result = PrintJson(root);
++    cJSON_Delete(root);
++    return result.empty() ? message : result;
 +}
 +
 +// Drops emoji, pictographs and markdown emphasis, which the voice would read out.
@@ -1027,6 +1200,27 @@ index 0000000..057d1f2
 +            "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}"));
 +    }
 +
++    // The same tools in Claude's shape: {name, description, input_schema}.
++    cJSON* claude_tools = cJSON_CreateArray();
++    cJSON* entry = nullptr;
++    cJSON_ArrayForEach(entry, tools) {
++        cJSON* function = cJSON_GetObjectItem(entry, "function");
++        cJSON* tool = cJSON_CreateObject();
++        cJSON_AddItemToObject(tool, "name", cJSON_Duplicate(cJSON_GetObjectItem(function, "name"), true));
++        cJSON_AddItemToObject(tool, "description",
++                              cJSON_Duplicate(cJSON_GetObjectItem(function, "description"), true));
++        cJSON* schema = cJSON_Duplicate(cJSON_GetObjectItem(function, "parameters"), true);
++        if (!cJSON_IsObject(schema)) {
++            cJSON_Delete(schema);
++            schema = cJSON_CreateObject();
++        }
++        if (!cJSON_HasObjectItem(schema, "type")) cJSON_AddStringToObject(schema, "type", "object");
++        cJSON_AddItemToObject(tool, "input_schema", schema);
++        cJSON_AddItemToArray(claude_tools, tool);
++    }
++    claude_tools_json_ = PrintJson(claude_tools);
++    cJSON_Delete(claude_tools);
++
 +    char* printed = cJSON_PrintUnformatted(tools);
 +    tools_json_ = printed ? printed : "[]";
 +    cJSON_free(printed);
@@ -1078,6 +1272,7 @@ index 0000000..057d1f2
 +}
 +
 +std::string LocalAgentProtocol::Chat(const std::string& user_text) {
++    if (kit_api::IsClaude(settings_.llm)) return ChatClaude(user_text);
 +    const int64_t now = esp_timer_get_time();
 +    if (now - last_turn_us_ > kHistoryExpiryUs) history_.clear();
 +    last_turn_us_ = now;
@@ -1178,6 +1373,137 @@ index 0000000..057d1f2
 +    // Failed or aborted: drop the unfinished turn.
 +    history_.resize(turn_start);
 +    return "";
++}
++
++// The same turn through Claude's own API. Within a turn Claude's messages are
++// sent back exactly as they came (thinking blocks included); a finished turn is
++// stored without its thinking blocks (ClaudeWithoutThinking).
++std::string LocalAgentProtocol::ChatClaude(const std::string& user_text) {
++    const int64_t now = esp_timer_get_time();
++    if (now - last_turn_us_ > kHistoryExpiryUs) history_.clear();
++    last_turn_us_ = now;
++    if (tools_json_.empty()) LoadTools();
++    for (auto& m : history_) {
++        if (m.find("\"type\":\"image\"") != std::string::npos) m = ClaudeWithoutPhotos(m);
++    }
++
++    const size_t turn_start = history_.size();
++    history_.push_back("{\"role\":\"user\",\"content\":" + JsonEscape(user_text) + "}");
++    bool used_tools = false;
++    bool declined = false;
++    std::string reply;
++    bool finished = false;
++
++    for (int round = 0; round < kMaxToolRounds && !aborted_; round++) {
++        cJSON* request = cJSON_CreateObject();
++        cJSON_AddStringToObject(request, "model", settings_.llm.model.c_str());
++        cJSON_AddNumberToObject(request, "max_tokens", kClaudeMaxTokens);
++        cJSON_AddStringToObject(request, "system", settings_.prompt.c_str());
++        cJSON* messages = cJSON_AddArrayToObject(request, "messages");
++        for (const auto& m : history_) cJSON_AddItemToArray(messages, cJSON_Parse(m.c_str()));
++        cJSON_AddItemToObject(request, "tools", cJSON_Parse(claude_tools_json_.c_str()));
++        // The prompt and tools are the same every time: cache them, with the conversation so far.
++        cJSON* cache = cJSON_AddObjectToObject(request, "cache_control");
++        cJSON_AddStringToObject(cache, "type", "ephemeral");
++        const kit_api::Result result = kit_api::CreateMessage(settings_.llm, request, 60000);
++        cJSON_Delete(request);
++        if (!result.ok()) break;
++
++        cJSON* root = cJSON_Parse(result.body.c_str());
++        cJSON* content = cJSON_GetObjectItem(root, "content");
++        cJSON* stop = cJSON_GetObjectItem(root, "stop_reason");
++        const std::string stop_reason = cJSON_IsString(stop) ? stop->valuestring : "";
++        if (stop_reason == "refusal") {
++            // Anthropic's safety checks declined it (HTTP 200, no answer).
++            cJSON* category = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "stop_details"), "category");
++            ESP_LOGW(TAG, "Claude declined (%s)", cJSON_IsString(category) ? category->valuestring : "no category");
++            declined = true;
++        }
++        if (declined || !cJSON_IsArray(content)) {
++            cJSON_Delete(root);
++            break;
++        }
++        reply = Trim(kit_api::MessageText(root));
++
++        if (stop_reason == "tool_use") {
++            // Keep Claude's turn as it came, then one message with all the results.
++            cJSON* assistant = cJSON_CreateObject();
++            cJSON_AddStringToObject(assistant, "role", "assistant");
++            cJSON_AddItemToObject(assistant, "content", cJSON_Duplicate(content, true));
++            history_.push_back(PrintJson(assistant));
++            cJSON_Delete(assistant);
++
++            cJSON* user = cJSON_CreateObject();
++            cJSON_AddStringToObject(user, "role", "user");
++            cJSON* results = cJSON_AddArrayToObject(user, "content");
++            cJSON* block = nullptr;
++            cJSON_ArrayForEach(block, content) {
++                if (!HasType(block, "tool_use")) continue;
++                cJSON* id = cJSON_GetObjectItem(block, "id");
++                cJSON* name = cJSON_GetObjectItem(block, "name");
++                const std::string arguments = PrintJson(cJSON_GetObjectItem(block, "input"));
++                std::string text = CallTool(cJSON_IsString(name) ? name->valuestring : "",
++                                            arguments.empty() ? "{}" : arguments);
++                cJSON* item = cJSON_CreateObject();
++                cJSON_AddStringToObject(item, "type", "tool_result");
++                cJSON_AddStringToObject(item, "tool_use_id", cJSON_IsString(id) ? id->valuestring : "");
++                cJSON* parts = cJSON_AddArrayToObject(item, "content");
++                cJSON* image = nullptr;
++                if (!pending_photo_.empty()) {
++                    // take_photo: the picture goes back inside its own result.
++                    image = cJSON_CreateObject();
++                    cJSON_AddStringToObject(image, "type", "image");
++                    cJSON* source = cJSON_AddObjectToObject(image, "source");
++                    cJSON_AddStringToObject(source, "type", "base64");
++                    cJSON_AddStringToObject(source, "media_type", "image/jpeg");
++                    const size_t comma = pending_photo_.find(',');  // after "data:image/jpeg;base64"
++                    cJSON_AddStringToObject(source, "data", pending_photo_.substr(comma + 1).c_str());
++                    pending_photo_.clear();
++                    text = "Photo taken:";
++                }
++                cJSON* note = cJSON_CreateObject();
++                cJSON_AddStringToObject(note, "type", "text");
++                cJSON_AddStringToObject(note, "text", text.c_str());
++                cJSON_AddItemToArray(parts, note);
++                if (image) cJSON_AddItemToArray(parts, image);
++                cJSON_AddItemToArray(results, item);
++            }
++            history_.push_back(PrintJson(user));
++            cJSON_Delete(user);
++            cJSON_Delete(root);
++            used_tools = true;
++            if (sleep_pending_) {
++                // As in Chat: no second round for sleep, just the goodbye.
++                if (reply.empty()) reply = sleep_goodbye_;
++                if (reply.empty()) reply = Lines(danish_lines_).goodnight;
++                finished = true;
++                break;
++            }
++            continue;
++        }
++        cJSON_Delete(root);
++        if (reply.empty() && used_tools) reply = Lines(danish_lines_).done;
++        finished = !reply.empty();
++        break;
++    }
++
++    if (!finished) {
++        // Failed, aborted or declined: drop the unfinished turn.
++        history_.resize(turn_start);
++        return declined ? Lines(danish_lines_).declined : "";
++    }
++    history_.push_back("{\"role\":\"assistant\",\"content\":" + JsonEscape(reply) + "}");
++    for (size_t i = turn_start; i < history_.size(); i++) {
++        if (history_[i].rfind("{\"role\":\"assistant\",\"content\":[", 0) == 0) {
++            history_[i] = ClaudeWithoutThinking(history_[i]);
++        }
++    }
++    // Forget the oldest turns; history must start at a user's own words (not tool results).
++    while (history_.size() > kMaxHistoryMessages ||
++           (!history_.empty() && history_.front().rfind("{\"role\":\"user\",\"content\":\"", 0) != 0)) {
++        history_.erase(history_.begin());
++    }
++    return reply;
 +}
 +
 +void LocalAgentProtocol::Speak(const std::string& text, const std::function<void()>& on_first_audio) {
@@ -1294,10 +1620,10 @@ index 0000000..057d1f2
 +#endif  // CONFIG_KIT_LOCAL_AGENT
 diff --git a/main/protocols/local_agent_protocol.h b/main/protocols/local_agent_protocol.h
 new file mode 100644
-index 0000000..41a45f0
+index 0000000..fcdebd4
 --- /dev/null
 +++ b/main/protocols/local_agent_protocol.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,107 @@
 +#ifndef LOCAL_AGENT_PROTOCOL_H
 +#define LOCAL_AGENT_PROTOCOL_H
 +
@@ -1319,7 +1645,7 @@ index 0000000..41a45f0
 +// Plays the voice server's role on the robot itself. Instead of streaming
 +// audio to a server, it calls OpenAI-compatible HTTPS APIs directly:
 +// speech-to-text, the LLM (with the robot's own MCP tools), then
-+// text-to-speech. To the rest of the firmware it looks like any other
++// text-to-speech. Claude is called through its own API (ChatClaude). To the rest of the firmware it looks like any other
 +// Protocol: it receives the "listen"/"abort"/"mcp" messages the app sends,
 +// and emits the same "stt", "tts", "llm" and "mcp" messages a server would.
 +class LocalAgentProtocol : public Protocol {
@@ -1350,6 +1676,7 @@ index 0000000..41a45f0
 +    void ProcessUtterance(std::vector<std::vector<uint8_t>> packets);
 +    std::string Transcribe(const std::string& ogg);
 +    std::string Chat(const std::string& user_text);
++    std::string ChatClaude(const std::string& user_text);
 +    std::string CallTool(const std::string& name, const std::string& arguments);
 +    // Streams the reply's speech; on_first_audio runs once, just before sound starts.
 +    void Speak(const std::string& text, const std::function<void()>& on_first_audio);
@@ -1374,11 +1701,14 @@ index 0000000..41a45f0
 +    std::string sleep_goodbye_;  // from the go_to_sleep call
 +    std::string pending_photo_;  // data: URL from take_photo, sent with the next request
 +
-+    // Conversation so far as serialized chat messages; worker task only.
++    // Conversation so far as serialized chat messages, in the format of the API
++    // in use (OpenAI or Claude; fixed until the next restart); worker task only.
 +    std::vector<std::string> history_;
 +    int64_t last_turn_us_ = 0;
-+    // OpenAI "tools" array (JSON) and the function name -> MCP tool name map.
++    // The tools as an OpenAI and a Claude "tools" array (JSON), and the
++    // function name -> MCP tool name map.
 +    std::string tools_json_;
++    std::string claude_tools_json_;
 +    std::map<std::string, std::string> tool_names_;
 +
 +    // Pending MCP requests, answered from SendText on the main task.
