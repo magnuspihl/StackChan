@@ -86,8 +86,9 @@
 
   <section id="step-settings" class="disabled">
     <h2>3. Settings</h2>
-    <p class="muted">Empty fields keep what the robot already has. You can come back and change settings any time; plug
-      the robot in and use only this step.</p>
+    <p class="muted">The form fills in with the robot's settings when you connect and after an install (keys only show
+      as set: they never leave the robot). Installing firmware keeps them. Empty fields keep what the robot already has.
+      You can come back and change settings any time; plug the robot in and use only this step.</p>
     <div class="buttons"><button class="secondary" id="read">Show current settings</button></div>
     <p id="current" class="muted"></p>
 
@@ -97,6 +98,10 @@
         <div><label for="ssid">Network name</label><input id="ssid" autocomplete="off"></div>
         <div><label for="wifi-pass">Password</label><input id="wifi-pass" type="password" autocomplete="off"></div>
       </div>
+      <div class="buttons"><button class="secondary" id="test-wifi">Test</button></div>
+      <p class="muted">Shows whether the robot is online, how strong its signal is, and which networks it can see.
+        It needs talk mode. A new network is tried when you save: the page then tells you whether it connected.</p>
+      <p id="test-wifi-result" class="status"></p>
     </fieldset>
 
     <fieldset>
@@ -111,6 +116,7 @@
         <div><label for="speech-preset">Speech (hearing and voice)</label>
           <select id="speech-preset">
             <option value="openai">OpenAI</option>
+            <option value="google">Google (Gemini)</option>
             <option value="danish">My own speech server (Danish)</option>
             <option value="english">My own speech server (English)</option>
             <option value="custom">Custom</option>
@@ -162,7 +168,8 @@
         <div><label for="tts_voice">Voice</label><input id="tts_voice">
           <select id="tts_voice_pick" hidden></select></div>
       </div>
-      <p class="muted">Must return raw 24 kHz audio for <code>response_format: "pcm"</code>, as OpenAI does.</p>
+      <p class="muted">Must return raw 24 kHz audio for <code>response_format: "pcm"</code>, as OpenAI does. Google
+        (Gemini) works too: the robot uses Google's own API for both hearing and voice.</p>
       <div class="buttons"><button class="secondary" id="test-tts">Test (the robot speaks)</button>
         <button class="secondary" id="list-voices">List voices</button></div>
       <p id="test-tts-result" class="status"></p>

@@ -55,7 +55,10 @@ Things to know:
 - **Claude** is called through its own API (not the OpenAI-compatible one),
   with thinking turned down so replies start sooner. The flasher's Claude
   choice fills in Claude Sonnet 5.5; Claude Haiku 5.5 is faster and cheaper.
-- The voice service must return raw 24 kHz audio (`response_format: "pcm"`),
+- **Google (Gemini)** can do the hearing and the voice: pick it under Speech
+  and give it a Gemini API key. It uses Google's own API; the flasher fills in
+  `gemini-3.5-flash-lite` for hearing and `gemini-3.8-flash-lite-tts` for the
+  voice. Other voice services must return raw 24 kHz audio (`response_format: "pcm"`),
   as OpenAI does. To keep speech on your own machine (Danish or English, NVIDIA GPU), see [speech/](speech/).
 - To build the firmware yourself: `./firmware/build.sh` (Docker, ~10 minutes),
   then flash with `./firmware/flash.sh` or point the web flasher at it

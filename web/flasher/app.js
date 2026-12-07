@@ -17,6 +17,12 @@ const SPEECH_PRESETS = {
     stt_url: "https://api.openai.com/v1", stt_model: "gpt-4o-mini-transcribe", stt_lang: "en",
     tts_url: "https://api.openai.com/v1", tts_model: "gpt-4o-mini-tts", tts_voice: "coral", reply_lang: "English",
   }),
+  // Gemini's own API (the firmware's kit_api speaks it when the address is Google's).
+  google: () => ({
+    stt_url: "https://generativelanguage.googleapis.com/v1beta", stt_model: "gemini-3.5-flash-lite", stt_lang: "en",
+    tts_url: "https://generativelanguage.googleapis.com/v1beta", tts_model: "gemini-3.8-flash-lite-tts",
+    tts_voice: "Kore", reply_lang: "English",
+  }),
   // speech/docker-compose.yml: speaches on :8000 (both languages' hearing, the English voice),
   // roest-tts (the Danish voice) on :8881.
   danish: (server) => ({
@@ -182,6 +188,7 @@ async function connect() {
   $("step-flash").classList.remove("disabled");
   $("step-restore").classList.remove("disabled");
   $("step-settings").classList.remove("disabled");
+  if (await loadRobotSettings(8000)) setStatus("connect-status", "Connected. Its settings are shown in step 3.", "ok");
 }
 
 // ---------- step 2: back up and install ----------
@@ -264,8 +271,12 @@ async function flash() {
     // Only the firmware parts: the robot's settings and Wi-Fi stay.
     await write(loader, files, progress);
   });
-  setStatus("flash-status", "Installed. The robot is restarting; continue with the settings.", "ok");
+  setStatus("flash-status", "Installed. The robot is restarting…", "ok");
   log("Firmware installed.");
+  // Settings survive an install: show them, so there is nothing to re-enter.
+  const read = await loadRobotSettings(40000);
+  setStatus("flash-status", read ? "Installed. The robot kept its settings (step 3 shows them)."
+    : "Installed. The robot is restarting; continue with the settings.", "ok");
 }
 
 // ---------- restore a backup ----------
@@ -338,7 +349,9 @@ function showCurrent(info) {
   const s = info.settings;
   const keys = SECRET_KEYS.map((k) => `${k.split("_")[0].toUpperCase()} key ${s[k] ? "set" : "not set"}`).join(", ");
   const wifi = info.wifi.length ? info.wifi.join(", ") : "none";
-  $("current").textContent = `Firmware ${info.firmware}. Wi-Fi networks: ${wifi}. ${keys}.`;
+  // "firmware" is M5's app version, the same in every kit build; "kit" tells the builds apart.
+  const build = info.kit ? `Kit build ${info.kit} (firmware ${info.firmware})` : `Firmware ${info.firmware}`;
+  $("current").textContent = `${build}. Wi-Fi networks: ${wifi}. ${keys}.`;
   if (s.persona) $("persona").value = s.persona;
   $("boot_ai").checked = !!info.boot_ai;
   // Show stored values; empty means the firmware's default is in use.
@@ -346,6 +359,13 @@ function showCurrent(info) {
   // The AI choice follows the stored address, so it never says Claude next to OpenAI's URL.
   const llm = $("llm_url").value;
   $("ai-preset").value = Object.keys(AI_PRESETS).find((p) => AI_PRESETS[p] && AI_PRESETS[p].llm_url === llm) || "custom";
+  // Likewise for speech, where the address says which service it is.
+  const stt = $("stt_url").value;
+  for (const p of ["openai", "google"]) {
+    if (SPEECH_PRESETS[p]().stt_url !== stt) continue;
+    $("speech-preset").value = p;
+    $("speech-server-row").hidden = true;
+  }
   updateSameKey();
   forgetVoices();
   log("Read the robot's settings.");
@@ -355,6 +375,26 @@ async function readSettings() {
   setStatus("save-status", "");
   const info = await withRobot((link) => link.waitUntilReady(8000));
   showCurrent(info);
+}
+
+// Fills the form from the robot after connecting and after an install, so
+// Save never overwrites its settings with this page's defaults. Keeps trying
+// while the robot restarts (it reappears on USB as a new device); quiet if it
+// can't (factory firmware has no settings to read).
+async function loadRobotSettings(totalMs) {
+  const end = Date.now() + totalMs;
+  for (;;) {
+    try {
+      showCurrent(await withRobot((link) => link.waitUntilReady(Math.max(2000, end - Date.now()))));
+      return true;
+    } catch (err) {
+      if (Date.now() > end) {
+        log(`Couldn't read the robot's settings (${err.message}). The form shows this page's defaults.`);
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
 }
 
 // The form's values as the robot stores them (empty fields left out).
@@ -378,6 +418,17 @@ function formValues() {
 // ---------- tests (run by the robot: the page can't reach http LAN servers) ----------
 
 const OPENAI_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"];
+// Gemini TTS's prebuilt voices and Google's description of each; every voice
+// speaks every language the model does.
+const GEMINI_VOICES = [
+  ["Zephyr", "bright"], ["Puck", "upbeat"], ["Charon", "informative"], ["Kore", "firm"], ["Fenrir", "excitable"],
+  ["Leda", "youthful"], ["Orus", "firm"], ["Aoede", "breezy"], ["Callirrhoe", "easy-going"], ["Autonoe", "bright"],
+  ["Enceladus", "breathy"], ["Iapetus", "clear"], ["Umbriel", "easy-going"], ["Algieba", "smooth"],
+  ["Despina", "smooth"], ["Erinome", "clear"], ["Algenib", "gravelly"], ["Rasalgethi", "informative"],
+  ["Laomedeia", "upbeat"], ["Achernar", "soft"], ["Alnilam", "firm"], ["Schedar", "even"], ["Gacrux", "mature"],
+  ["Pulcherrima", "forward"], ["Achird", "friendly"], ["Zubenelgenubi", "casual"], ["Vindemiatrix", "gentle"],
+  ["Sadachbia", "lively"], ["Sadaltager", "knowledgeable"], ["Sulafat", "warm"],
+];
 
 // A speech server that has just started (or unloaded its models) can take minutes to answer the first time.
 const SLOW_START = " A speech server that is just starting can take a few minutes.";
@@ -408,12 +459,86 @@ async function testTts() {
     `OK: ${r.seconds.toFixed(1)} s of speech, first sound after ${(r.first_ms / 1000).toFixed(1)} s. ${where}`, "ok");
 }
 
+function signalWord(rssi) {
+  return rssi >= -60 ? "strong" : rssi >= -70 ? "fair" : "weak";
+}
+
+// Why the robot's last connection attempt failed (esp_wifi disconnect reasons).
+function wifiReason(code) {
+  if (code === 201) return "None of its saved networks is in range.";
+  if ([210, 211].includes(code)) {
+    return "It found the network but has no password for it, or one of the wrong kind: type the password and save.";
+  }
+  if ([2, 15, 202, 204].includes(code)) return "The network turned it away: check the password.";
+  return code ? `The last attempt failed (code ${code}).` : "";
+}
+
+// One line about the robot's Wi-Fi; `wanted` is the network name typed in the form, if any.
+function describeWifi(r, wanted) {
+  if (r.connected) {
+    const other = wanted && wanted !== r.ssid ? ` It is not on “${wanted}”.` : "";
+    return [`Connected to “${r.ssid}”, ${signalWord(r.rssi)} signal (${r.rssi} dBm), address ${r.ip}.${other}`, "ok"];
+  }
+  const parts = ["Not connected.", wifiReason(r.reason)];
+  if (r.seen.length) {
+    parts.push(`It can see: ${r.seen.slice(0, 8).map((n) => `${n.ssid} (${signalWord(n.rssi)})`).join(", ")}.`);
+    if (wanted) {
+      const found = r.seen.find((n) => n.ssid === wanted);
+      parts.push(found ? `“${wanted}” is in range.` : `“${wanted}” is not among them: check the name, or move closer.`);
+    }
+  } else {
+    parts.push("It hasn't found any networks yet.");
+  }
+  return [parts.filter(Boolean).join(" "), "bad"];
+}
+
+async function testWifi() {
+  setStatus("test-wifi-result", "Asking the robot…");
+  const r = await withRobot(async (link) => {
+    await link.waitUntilReady(8000);
+    return link.send({ cmd: "test_wifi" }).catch((err) => {
+      if (/unknown command/.test(err.message)) throw new Error("This test needs newer kit firmware: install it in step 2.");
+      throw err;
+    });
+  });
+  setStatus("test-wifi-result", ...describeWifi(r, $("ssid").value.trim()));
+}
+
+// After a save with a new network: wait for the robot to restart and try it.
+async function checkWifiAfterSave(ssid) {
+  setStatus("test-wifi-result", `Waiting for the robot to restart and join “${ssid}”…`);
+  const end = Date.now() + 45000;
+  let last = null;
+  while (Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    try {
+      last = await withRobot(async (link) => {
+        await link.waitUntilReady(Math.max(2000, end - Date.now()));
+        return link.send({ cmd: "test_wifi" });
+      });
+      if (last.connected) break;
+    } catch {
+      // Still restarting, or Wi-Fi not started yet.
+    }
+  }
+  if (last) {
+    const [text, kind] = describeWifi(last, ssid);
+    setStatus("test-wifi-result", text, kind);
+    log(`Wi-Fi: ${text}`);
+  } else {
+    setStatus("test-wifi-result", "Couldn't ask the robot about Wi-Fi. Is it in talk mode?", "bad");
+  }
+}
+
 // Once the server has listed its voices, the Voice field becomes a dropdown of them; the text field
 // (which save and the tests read) follows it. Changing the voice server turns it back into a text field.
+// voices: names, or [name, description] pairs (shown as "Kore – firm").
 function showVoices(voices) {
   const pick = $("tts_voice_pick");
-  pick.replaceChildren(...voices.map((v) => Object.assign(document.createElement("option"), { value: v, textContent: v })));
-  if (voices.includes($("tts_voice").value.trim())) pick.value = $("tts_voice").value.trim();
+  const entries = voices.map((v) => (Array.isArray(v) ? v : [v, ""]));
+  pick.replaceChildren(...entries.map(([value, about]) =>
+    Object.assign(document.createElement("option"), { value, textContent: about ? `${value} – ${about}` : value })));
+  if (entries.some(([value]) => value === $("tts_voice").value.trim())) pick.value = $("tts_voice").value.trim();
   $("tts_voice").value = pick.value;
   pick.hidden = false;
   $("tts_voice").hidden = true;
@@ -429,6 +554,10 @@ function forgetVoices() {
 async function listVoices() {
   if (/api\.openai\.com/.test($("tts_url").value)) {
     showVoices(OPENAI_VOICES);
+    return;
+  }
+  if (/generativelanguage\.googleapis\.com/.test($("tts_url").value)) {
+    showVoices(GEMINI_VOICES);
     return;
   }
   const r = await robotTest("voices", "test-tts-result", SLOW_START);
@@ -454,9 +583,12 @@ async function save() {
   setStatus("save-status", "Waiting for the robot…");
   await withRobot(async (link) => {
     await link.waitUntilReady();
-    if (ssid) {
+    // An empty password box keeps the password the robot has for a network it already knows
+    // (the box empties after every save, the name stays). Only a new network is saved without one.
+    const known = ssid && !password && (await link.send({ cmd: "info" })).wifi.includes(ssid);
+    if (ssid && !known) {
       await link.send({ cmd: "wifi", ssid, password });
-      log(`Wi-Fi network "${ssid}" saved.`);
+      log(`Wi-Fi network "${ssid}" saved${password ? "" : " (no password)"}.`);
     }
     const reply = await link.send({ cmd: "set", values });
     log(`${reply.changed} setting(s) saved.`);
@@ -467,6 +599,7 @@ async function save() {
   $("wifi-pass").value = "";
   resetPersona = false;
   setStatus("save-status", "Saved. The robot restarts with the new settings; open the AI Agent app to try it.", "ok");
+  if (ssid && password && $("boot_ai").checked) await checkWifiAfterSave(ssid);
 }
 
 // ---------- wiring ----------
@@ -481,6 +614,7 @@ if (!("serial" in navigator)) {
 $("connect").addEventListener("click", () => run("connect-status", connect));
 $("flash").addEventListener("click", () => run("flash-status", flash));
 $("restore").addEventListener("click", () => run("restore-status", restore));
+$("test-wifi").addEventListener("click", () => run("test-wifi-result", testWifi));
 $("test-llm").addEventListener("click", () => run("test-llm-result", testLlm));
 $("test-stt").addEventListener("click", () => run("test-stt-result", testStt));
 $("test-tts").addEventListener("click", () => run("test-tts-result", testTts));
