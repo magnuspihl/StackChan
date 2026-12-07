@@ -12,15 +12,22 @@ index 3680c68..2ce1061 100644
              "system_info.cc"
              "application.cc"
 diff --git a/firmware/main/Kconfig.projbuild b/firmware/main/Kconfig.projbuild
-index c8760d4..c818f0e 100644
+index c8760d4..5c92aa5 100644
 --- a/firmware/main/Kconfig.projbuild
 +++ b/firmware/main/Kconfig.projbuild
-@@ -1005,3 +1005,77 @@ menu "BLE prph Configuration"
+@@ -1005,3 +1005,84 @@ menu "BLE prph Configuration"
              Use this option to enable resolving peer's address.
  
  endmenu
 +
 +menu "StackChan Kit: on-device agent"
++
++config KIT_BUILD
++    string "Kit build label (set by build.sh from git describe)"
++    default "dev"
++    help
++        Reported to the web flasher next to the app version, which stays at
++        M5Stack's own version whatever the kit changes.
 +
 +config KIT_LOCAL_AGENT
 +    bool "Run the agent on the robot (no voice server)"
@@ -623,10 +630,10 @@ index 0d73851..192f411 100644
                         "Create a reminder. Duration is in seconds. Message is what to say when time is up. Set repeat "
 diff --git a/firmware/main/hal/kit_serial_config.cpp b/firmware/main/hal/kit_serial_config.cpp
 new file mode 100644
-index 0000000..dab181a
+index 0000000..8931572
 --- /dev/null
 +++ b/firmware/main/hal/kit_serial_config.cpp
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,599 @@
 +/*
 + * Kit: settings over USB, for the web flasher.
 + *
@@ -634,6 +641,8 @@ index 0000000..dab181a
 + *   KIT {"cmd":"info"}
 + *   KIT {"cmd":"set","values":{"llm_key":"...","llm_model":"..."}}   ("" resets a key to its default)
 + *   KIT {"cmd":"wifi","ssid":"...","password":"..."}
++ *   KIT {"cmd":"test_wifi"}   (connected or not, the network and signal, what the
++ *     last scan saw, and why the last connection attempt failed; needs talk mode)
 + *   KIT {"cmd":"boot_ai","on":true}   (start straight in the AI Agent)
 + *   KIT {"cmd":"test_llm" | "test_tts" | "test_stt" | "voices","values":{...}}
 + *     try settings before saving them: the robot makes the requests itself (the
@@ -656,10 +665,13 @@ index 0000000..dab181a
 +#include <freertos/task.h>
 +#include <freertos/semphr.h>
 +#include <ssid_manager.h>
++#include <wifi_manager.h>
++#include <wifi_station.h>
 +
 +#include <esp_heap_caps.h>
 +#include <esp_timer.h>
 +
++#include <algorithm>
 +#include <cstring>
 +#include <string>
 +#include <vector>
@@ -713,7 +725,15 @@ index 0000000..dab181a
 +    std::string line = std::string("\nKIT-REPLY ") + (printed ? printed : "{}") + "\n";
 +    cJSON_free(printed);
 +    cJSON_Delete(reply);
-+    usb_serial_jtag_write_bytes(line.data(), line.size(), pdMS_TO_TICKS(1000));
++    // The driver refuses a write larger than its whole send buffer (1024 bytes)
++    // instead of waiting, so a long reply ("info" with a long personality) goes
++    // out in pieces.
++    for (size_t at = 0; at < line.size();) {
++        const size_t piece = std::min<size_t>(512, line.size() - at);
++        const int sent     = usb_serial_jtag_write_bytes(line.data() + at, piece, pdMS_TO_TICKS(1000));
++        if (sent <= 0) break;
++        at += sent;
++    }
 +}
 +
 +void ReplyError(const std::string& error)
@@ -729,6 +749,7 @@ index 0000000..dab181a
 +    cJSON* reply = cJSON_CreateObject();
 +    cJSON_AddBoolToObject(reply, "ok", true);
 +    cJSON_AddStringToObject(reply, "firmware", esp_app_get_description()->version);
++    cJSON_AddStringToObject(reply, "kit", CONFIG_KIT_BUILD);  // M5's version above never changes with the kit
 +    cJSON_AddStringToObject(reply, "mac", SystemInfo::GetMacAddress().c_str());
 +
 +    // Only what is stored on the robot; empty means the build default applies.
@@ -807,6 +828,36 @@ index 0000000..dab181a
 +    ESP_LOGI(kTag, "Saved Wi-Fi network %s", ssid->valuestring);
 +    cJSON* reply = cJSON_CreateObject();
 +    cJSON_AddBoolToObject(reply, "ok", true);
++    Reply(reply);
++}
++
++void HandleTestWifi()
++{
++    auto& wifi = WifiManager::GetInstance();
++    if (!wifi.IsInitialized()) {
++        ReplyError("Wi-Fi is off: it only runs in talk mode. Open the AI Agent app on the robot, then test again.");
++        return;
++    }
++    cJSON* reply = cJSON_CreateObject();
++    cJSON_AddBoolToObject(reply, "ok", true);
++    const bool connected = wifi.IsConnected();
++    cJSON_AddBoolToObject(reply, "connected", connected);
++    if (connected) {
++        cJSON_AddStringToObject(reply, "ssid", wifi.GetSsid().c_str());
++        cJSON_AddNumberToObject(reply, "rssi", wifi.GetRssi());
++        cJSON_AddStringToObject(reply, "ip", wifi.GetIpAddress().c_str());
++    } else {
++        // An esp_wifi disconnect reason, e.g. 201 no network found, 202/15 rejected (often a wrong password).
++        cJSON_AddNumberToObject(reply, "reason", WifiStationLastDisconnectReason());
++    }
++    // What the robot heard when it last looked (it stops looking once connected).
++    cJSON* seen = cJSON_AddArrayToObject(reply, "seen");
++    for (const auto& ap : WifiStationLastScan()) {
++        cJSON* item = cJSON_CreateObject();
++        cJSON_AddStringToObject(item, "ssid", ap.ssid.c_str());
++        cJSON_AddNumberToObject(item, "rssi", ap.rssi);
++        cJSON_AddItemToArray(seen, item);
++    }
 +    Reply(reply);
 +}
 +
@@ -1117,6 +1168,8 @@ index 0000000..dab181a
 +            cJSON_AddBoolToObject(reply, "ok", true);
 +            Reply(reply);
 +        }
++    } else if (strcmp(cmd->valuestring, "test_wifi") == 0) {
++        HandleTestWifi();
 +    } else if (strncmp(cmd->valuestring, "test_", 5) == 0 || strcmp(cmd->valuestring, "voices") == 0) {
 +        RunTest(cmd->valuestring, TestSettings(cJSON_GetObjectItem(root, "values")));
 +    } else if (strcmp(cmd->valuestring, "wifi") == 0) {
@@ -1125,6 +1178,9 @@ index 0000000..dab181a
 +        cJSON* reply = cJSON_CreateObject();
 +        cJSON_AddBoolToObject(reply, "ok", true);
 +        Reply(reply);
++        // A tap on the home button leaves a "go to the menu" note that would
++        // otherwise win over "start in talk mode" at every restart from here.
++        GetHAL().clearWarmRebootRequest();
 +        vTaskDelay(pdMS_TO_TICKS(300));
 +        esp_restart();
 +    } else {

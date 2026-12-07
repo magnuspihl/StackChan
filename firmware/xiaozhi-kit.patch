@@ -191,10 +191,10 @@ index 9e73014..03e8573 100644
  class Theme {
 diff --git a/main/protocols/kit_api.cc b/main/protocols/kit_api.cc
 new file mode 100644
-index 0000000..05337e7
+index 0000000..c53df85
 --- /dev/null
 +++ b/main/protocols/kit_api.cc
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,591 @@
 +#include "kit_api.h"
 +
 +#include <sdkconfig.h>
@@ -207,7 +207,10 @@ index 0000000..05337e7
 +
 +#include <cJSON.h>
 +#include <esp_log.h>
++#include <esp_timer.h>
++#include <mbedtls/base64.h>
 +
++#include <algorithm>
 +#include <cstring>
 +#include <memory>
 +#include <mutex>
@@ -217,6 +220,31 @@ index 0000000..05337e7
 +namespace kit_api {
 +
 +namespace {
++
++// Once a voice has started, give up if no new audio arrives for this long.
++// The HTTP client's own timeout restarts whenever any bytes arrive, so a
++// connection that only trickles in after a Wi-Fi drop could otherwise keep
++// the robot "speaking" (and deaf) for minutes.
++constexpr int kSpeechStallMs = 15000;
++
++// Tracks when audio last arrived and tells the read loop when to stop.
++class StallWatch {
++public:
++    explicit StallWatch(int first_ms) : limit_ms_(first_ms), since_us_(esp_timer_get_time()) {}
++    void Audio() {
++        limit_ms_ = kSpeechStallMs;
++        since_us_ = esp_timer_get_time();
++    }
++    bool Stalled() const {
++        if (esp_timer_get_time() - since_us_ <= static_cast<int64_t>(limit_ms_) * 1000) return false;
++        ESP_LOGW(TAG, "No new voice audio for %d s: giving up", limit_ms_ / 1000);
++        return true;
++    }
++
++private:
++    int limit_ms_;
++    int64_t since_us_;
++};
 +
 +std::unique_ptr<Http> NewRequest(int timeout_ms) {
 +    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
@@ -298,8 +326,305 @@ index 0000000..05337e7
 +    return Finish(std::move(http), url, result);
 +}
 +
++bool IsGemini(const Endpoint& endpoint) {
++    return endpoint.base_url.find("generativelanguage.googleapis.com") != std::string::npos;
++}
++
++namespace {
++
++std::string Base64(const std::string& data) {
++    size_t len = 0;
++    mbedtls_base64_encode(nullptr, 0, &len, reinterpret_cast<const uint8_t*>(data.data()), data.size());
++    std::string out(len, '\0');
++    mbedtls_base64_encode(reinterpret_cast<uint8_t*>(out.data()), len, &len,
++                          reinterpret_cast<const uint8_t*>(data.data()), data.size());
++    out.resize(len);
++    return out;
++}
++
++std::string Unbase64(const char* text) {
++    const size_t in = strlen(text);
++    size_t len = 0;
++    mbedtls_base64_decode(nullptr, 0, &len, reinterpret_cast<const uint8_t*>(text), in);
++    std::string out(len, '\0');
++    if (mbedtls_base64_decode(reinterpret_cast<uint8_t*>(out.data()), len, &len,
++                              reinterpret_cast<const uint8_t*>(text), in) != 0) {
++        return "";
++    }
++    out.resize(len);
++    return out;
++}
++
++// POST {base}/interactions, Gemini's API for both hearing and voice.
++std::unique_ptr<Http> OpenInteraction(const Endpoint& endpoint, cJSON* request, int timeout_ms,
++                                      std::string& url, Result& result) {
++    char* printed = cJSON_PrintUnformatted(request);
++    std::string body = printed ? printed : "";
++    cJSON_free(printed);
++    url = JoinUrl(endpoint.base_url, "/interactions");
++    auto http = NewRequest(timeout_ms);
++    http->SetHeader("Content-Type", "application/json");
++    if (!endpoint.key.empty()) http->SetHeader("x-goog-api-key", endpoint.key);
++    http->SetContent(std::move(body));
++    if (!Send(*http, "POST", url, result)) return nullptr;
++    return http;
++}
++
++// "da" -> "Danish": the hearing prompt names the language it should expect.
++std::string LanguageName(const std::string& code) {
++    if (code.rfind("da", 0) == 0) return "Danish";
++    if (code.rfind("en", 0) == 0) return "English";
++    return code;
++}
++
++// Speech-to-text with a Gemini model. The recording goes inline (base64) with
++// an instruction; a transcription model (gemini-*-transcribe) gets the
++// language instead. Answers like the OpenAI API: {"text": "..."}.
++Result GeminiTranscribe(const Endpoint& endpoint, const std::string& language, const std::string& audio,
++                        const char* mime_type, int timeout_ms) {
++    const bool transcribe_model = endpoint.model.find("transcribe") != std::string::npos;
++    cJSON* request = cJSON_CreateObject();
++    cJSON_AddStringToObject(request, "model", endpoint.model.c_str());
++    cJSON* input = cJSON_AddArrayToObject(request, "input");
++    if (!transcribe_model) {
++        std::string prompt = "Transcribe the speech in this recording exactly as spoken";
++        if (!language.empty()) prompt += " (most likely " + LanguageName(language) + ")";
++        prompt += ". Reply with only the transcript, nothing else. If there is no speech, reply with nothing.";
++        cJSON* text = cJSON_CreateObject();
++        cJSON_AddStringToObject(text, "type", "text");
++        cJSON_AddStringToObject(text, "text", prompt.c_str());
++        cJSON_AddItemToArray(input, text);
++    }
++    cJSON* part = cJSON_CreateObject();
++    cJSON_AddStringToObject(part, "type", "audio");
++    cJSON_AddStringToObject(part, "data", Base64(audio).c_str());
++    cJSON_AddStringToObject(part, "mime_type", mime_type);
++    cJSON_AddItemToArray(input, part);
++    if (transcribe_model && !language.empty()) {
++        cJSON* config = cJSON_AddObjectToObject(cJSON_AddObjectToObject(request, "generation_config"),
++                                                "transcription_config");
++        cJSON_AddItemToArray(cJSON_AddArrayToObject(config, "language_codes"), cJSON_CreateString(language.c_str()));
++    }
++
++    std::string url;
++    Result result;
++    auto http = OpenInteraction(endpoint, request, timeout_ms, url, result);
++    cJSON_Delete(request);
++    if (!http) return result;
++    result = Finish(std::move(http), url, result);
++    if (!result.ok()) return result;
++
++    // The answer's text: "output_text", or the text parts of its model_output steps.
++    std::string text;
++    if (cJSON* root = cJSON_Parse(result.body.c_str())) {
++        cJSON* output = cJSON_GetObjectItem(root, "output_text");
++        if (cJSON_IsString(output)) {
++            text = output->valuestring;
++        } else {
++            cJSON* step = nullptr;
++            cJSON_ArrayForEach(step, cJSON_GetObjectItem(root, "steps")) {
++                cJSON* type = cJSON_GetObjectItem(step, "type");
++                if (cJSON_IsString(type) && strcmp(type->valuestring, "model_output") != 0) continue;
++                cJSON* item = nullptr;
++                cJSON_ArrayForEach(item, cJSON_GetObjectItem(step, "content")) {
++                    cJSON* value = cJSON_GetObjectItem(item, "text");
++                    if (cJSON_IsString(value)) text += value->valuestring;
++                }
++            }
++        }
++        cJSON_Delete(root);
++    }
++    cJSON* answer = cJSON_CreateObject();
++    cJSON_AddStringToObject(answer, "text", text.c_str());
++    char* printed = cJSON_PrintUnformatted(answer);
++    result.body = printed ? printed : "{}";
++    cJSON_free(printed);
++    cJSON_Delete(answer);
++    return result;
++}
++
++// Picks complete JSON objects out of a stream, however they are framed
++// (server-sent events, newline-separated, or one big JSON array).
++class JsonObjectStream {
++public:
++    explicit JsonObjectStream(std::function<bool(cJSON*)> on_object) : on_object_(std::move(on_object)) {}
++
++    // False once on_object asks to stop.
++    bool Feed(const char* data, int n) {
++        for (int i = 0; i < n; i++) {
++            const char c = data[i];
++            if (depth_ == 0 && c != '{') continue;  // framing between objects
++            current_ += c;
++            if (in_string_) {
++                if (escaped_) escaped_ = false;
++                else if (c == '\\') escaped_ = true;
++                else if (c == '"') in_string_ = false;
++            } else if (c == '"') {
++                in_string_ = true;
++            } else if (c == '{') {
++                depth_++;
++            } else if (c == '}' && --depth_ == 0) {
++                cJSON* object = cJSON_Parse(current_.c_str());
++                current_.clear();
++                const bool more = !object || on_object_(object);
++                cJSON_Delete(object);
++                if (!more) return false;
++            }
++        }
++        return true;
++    }
++
++private:
++    std::function<bool(cJSON*)> on_object_;
++    std::string current_;
++    int depth_ = 0;
++    bool in_string_ = false;
++    bool escaped_ = false;
++};
++
++bool EndsWith(const std::string& s, const char* suffix) {
++    const size_t n = strlen(suffix);
++    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
++}
++
++// An event type or status that means the answer is complete. Seen from Gemini
++// TTS (Dec 2026): interaction.created, interaction.status_update, step.start,
++// step.delta (the audio), step.stop; then the connection may stay open. TTS
++// answers in one step, so the end of a step after audio is the end of the speech.
++bool IsEndOfStream(const std::string& name) {
++    for (const char* end : {"complete", "completed", "stop", "stopped", "done", "end", "ended", "finished"}) {
++        if (name == end || EndsWith(name, (std::string(".") + end).c_str()) ||
++            EndsWith(name, (std::string("_") + end).c_str())) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Text-to-speech with a Gemini TTS model, streamed: each "step.delta" event
++// carries a piece of raw 24 kHz 16-bit mono PCM (audio/l16) as base64.
++Result GeminiSpeech(const Endpoint& endpoint, const std::string& voice, const std::string& text, int timeout_ms,
++                    const std::function<bool(const char* data, int len)>& on_data) {
++    cJSON* request = cJSON_CreateObject();
++    cJSON_AddStringToObject(request, "model", endpoint.model.c_str());
++    cJSON* turn = cJSON_CreateObject();
++    cJSON_AddStringToObject(turn, "type", "user_input");
++    cJSON* part = cJSON_CreateObject();
++    cJSON_AddStringToObject(part, "type", "text");
++    cJSON_AddStringToObject(part, "text", text.c_str());
++    cJSON_AddItemToArray(cJSON_AddArrayToObject(turn, "content"), part);
++    cJSON_AddItemToArray(cJSON_AddArrayToObject(request, "input"), turn);
++    cJSON* format = cJSON_AddObjectToObject(request, "response_format");
++    cJSON_AddStringToObject(format, "type", "audio");
++    cJSON_AddStringToObject(format, "mime_type", "audio/l16");
++    cJSON_AddNumberToObject(format, "sample_rate", kSpeechSampleRate);
++    if (!voice.empty()) {
++        cJSON* speaker = cJSON_CreateObject();
++        cJSON_AddStringToObject(speaker, "voice", voice.c_str());
++        cJSON_AddItemToArray(cJSON_AddArrayToObject(cJSON_AddObjectToObject(request, "generation_config"),
++                                                    "speech_config"),
++                             speaker);
++    }
++    cJSON_AddBoolToObject(request, "stream", true);
++
++    // Google has no model to load first (unlike a local voice server), so
++    // it gets less time than the caller allows.
++    const int wait_ms = std::min(timeout_ms, 30000);
++    std::string url;
++    Result result;
++    auto http = OpenInteraction(endpoint, request, wait_ms, url, result);
++    cJSON_Delete(request);
++    if (!http) return result;
++    if (!result.ok()) return Finish(std::move(http), url, result);
++    http->SetTimeout(kSpeechStallMs);
++    StallWatch watch(wait_ms);
++
++    size_t audio_bytes = 0;
++    std::string head;  // the start of the stream, logged if it held no audio
++    std::string error;
++    std::string seen_types;  // each event type is logged once
++    JsonObjectStream events([&](cJSON* event) {
++        cJSON* type = cJSON_GetObjectItem(event, "event_type");
++        if (cJSON_IsString(type)) {
++            const std::string name = type->valuestring;
++            if (seen_types.find("|" + name + "|") == std::string::npos) {
++                seen_types += "|" + name + "|";
++                ESP_LOGI(TAG, "Gemini stream: %s", name.c_str());
++            }
++            // Google may keep the connection open after the last event, so the
++            // end of the answer has to be read from the events, not the socket.
++            if (audio_bytes > 0 && IsEndOfStream(name)) return false;
++        }
++        cJSON* status = cJSON_GetObjectItem(event, "status");
++        if (!cJSON_IsString(status)) status = cJSON_GetObjectItem(cJSON_GetObjectItem(event, "interaction"), "status");
++        if (audio_bytes > 0 && cJSON_IsString(status) && IsEndOfStream(status->valuestring)) return false;
++        cJSON* problem = cJSON_GetObjectItem(event, "error");
++        if (cJSON_IsObject(problem)) {
++            cJSON* message = cJSON_GetObjectItem(problem, "message");
++            error = cJSON_IsString(message) ? message->valuestring : "error in the stream";
++            return false;
++        }
++        if (audio_bytes == 0 && cJSON_HasObjectItem(event, "steps")) {
++            // A whole answer instead of a stream (or a summary at its end, which
++            // repeats the audio: only used when nothing has played yet). Its
++            // audio is a WAV file: skip the header to the "data" chunk.
++            cJSON* step = nullptr;
++            cJSON_ArrayForEach(step, cJSON_GetObjectItem(event, "steps")) {
++                cJSON* item = nullptr;
++                cJSON_ArrayForEach(item, cJSON_GetObjectItem(step, "content")) {
++                    cJSON* item_type = cJSON_GetObjectItem(item, "type");
++                    cJSON* data = cJSON_GetObjectItem(item, "data");
++                    if (!cJSON_IsString(item_type) || strcmp(item_type->valuestring, "audio") != 0 ||
++                        !cJSON_IsString(data)) {
++                        continue;
++                    }
++                    std::string pcm = Unbase64(data->valuestring);
++                    const size_t at = pcm.rfind("RIFF", 0) == 0 ? pcm.find("data", 12) : std::string::npos;
++                    if (at != std::string::npos) pcm.erase(0, std::min(pcm.size(), at + 8));
++                    audio_bytes += pcm.size();
++                    if (pcm.empty()) continue;
++                    watch.Audio();
++                    if (!on_data(pcm.data(), pcm.size())) return false;
++                }
++            }
++            return true;
++        }
++        if (cJSON_IsString(type) && strcmp(type->valuestring, "step.delta") != 0) return true;
++        cJSON* delta = cJSON_GetObjectItem(event, "delta");
++        cJSON* delta_type = cJSON_GetObjectItem(delta, "type");
++        cJSON* data = cJSON_GetObjectItem(delta, "data");
++        if (!cJSON_IsString(delta_type) || strcmp(delta_type->valuestring, "audio") != 0 || !cJSON_IsString(data)) {
++            return true;
++        }
++        const std::string pcm = Unbase64(data->valuestring);
++        audio_bytes += pcm.size();
++        if (pcm.empty()) return true;
++        watch.Audio();
++        return on_data(pcm.data(), pcm.size());
++    });
++    char buffer[2048];
++    for (;;) {
++        const int n = http->Read(buffer, sizeof(buffer));
++        if (n <= 0) break;
++        if (head.size() < 400) head.append(buffer, std::min<size_t>(n, 400 - head.size()));
++        if (!events.Feed(buffer, n) || watch.Stalled()) break;
++    }
++    http->Close();
++    if (!error.empty()) {
++        result.status = 0;
++        result.error = "Gemini: " + error;
++        ESP_LOGE(TAG, "%s", result.error.c_str());
++    } else if (audio_bytes == 0) {
++        ESP_LOGW(TAG, "No audio in the Gemini stream. It began: %s", head.c_str());
++    }
++    return result;
++}
++
++}  // namespace
++
 +Result Transcribe(const Endpoint& endpoint, const std::string& language, std::string audio,
 +                  const char* filename, const char* mime_type, int timeout_ms) {
++    if (IsGemini(endpoint)) return GeminiTranscribe(endpoint, language, audio, mime_type, timeout_ms);
 +    const std::string boundary = "----stackchankit7MA4YWxk";
 +    std::string body;
 +    auto field = [&](const char* name, const std::string& value) {
@@ -327,6 +652,7 @@ index 0000000..05337e7
 +
 +Result StreamSpeech(const Endpoint& endpoint, const std::string& voice, const std::string& text,
 +                    int timeout_ms, const std::function<bool(const char* data, int len)>& on_data) {
++    if (IsGemini(endpoint)) return GeminiSpeech(endpoint, voice, text, timeout_ms, on_data);
 +    cJSON* request = cJSON_CreateObject();
 +    cJSON_AddStringToObject(request, "model", endpoint.model.c_str());
 +    cJSON_AddStringToObject(request, "voice", voice.c_str());
@@ -346,10 +672,13 @@ index 0000000..05337e7
 +    if (!Send(*http, "POST", url, result)) return result;
 +    if (!result.ok()) return Finish(std::move(http), url, result);
 +
++    // The first audio may take a while (a local server loading its model).
++    // After that every byte is audio, so a shorter wait per read is enough.
 +    char buffer[2048];
 +    for (;;) {
 +        const int n = http->Read(buffer, sizeof(buffer));
 +        if (n <= 0 || !on_data(buffer, n)) break;
++        http->SetTimeout(kSpeechStallMs);
 +    }
 +    http->Close();
 +    return result;
@@ -459,10 +788,10 @@ index 0000000..05337e7
 +#endif  // CONFIG_KIT_LOCAL_AGENT
 diff --git a/main/protocols/kit_api.h b/main/protocols/kit_api.h
 new file mode 100644
-index 0000000..42ee1cd
+index 0000000..4c94414
 --- /dev/null
 +++ b/main/protocols/kit_api.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,77 @@
 +#ifndef KIT_API_H
 +#define KIT_API_H
 +
@@ -508,6 +837,11 @@ index 0000000..42ee1cd
 +Result PostJson(const Endpoint& endpoint, const char* path, std::string body, int timeout_ms);
 +Result Get(const std::string& url, const std::string& key, int timeout_ms);
 +
++// Google's Gemini API (https://generativelanguage.googleapis.com/v1beta) for
++// hearing and voice: it has no OpenAI-style audio endpoints, so Transcribe and
++// StreamSpeech use its own Interactions API when the address is Google's.
++bool IsGemini(const Endpoint& endpoint);
++
 +// POST /audio/transcriptions with one audio file (multipart).
 +Result Transcribe(const Endpoint& endpoint, const std::string& language, std::string audio,
 +                  const char* filename, const char* mime_type, int timeout_ms);
@@ -537,10 +871,10 @@ index 0000000..42ee1cd
 +#endif  // KIT_API_H
 diff --git a/main/protocols/local_agent_protocol.cc b/main/protocols/local_agent_protocol.cc
 new file mode 100644
-index 0000000..a094cbb
+index 0000000..f21a889
 --- /dev/null
 +++ b/main/protocols/local_agent_protocol.cc
-@@ -0,0 +1,1077 @@
+@@ -0,0 +1,1096 @@
 +#include "local_agent_protocol.h"
 +
 +#include <sdkconfig.h>
@@ -603,8 +937,12 @@ index 0000000..a094cbb
 +};
 +constexpr const char* kSleepTool = "go_to_sleep";
 +constexpr const char* kPhotoTool = "take_photo";
-+// Photos are sent once; later requests carry this instead of the image.
-+constexpr const char* kPhotoPlaceholder = "[A photo you took earlier; it is no longer attached.]";
++// Photos are sent once; later requests carry this instead of the image. It must
++// say the photo WAS seen: "no longer attached" alone made Claude decide it had
++// never seen the photos and take back correct descriptions.
++constexpr const char* kPhotoPlaceholder =
++    "[Photo removed to save space. You saw it when it was taken, and what you said about it then was "
++    "based on it.]";
 +
 +// Conversation memory: a few turns, forgotten after a quiet spell.
 +constexpr size_t kMaxHistoryMessages = 20;
@@ -658,6 +996,21 @@ index 0000000..a094cbb
 +}
 +
 +bool IsPhantom(const std::string& text) {
++    // Gemini marks what isn't speech in brackets ("<noise>", "[Silence]"):
++    // a transcript with no words outside brackets is nothing.
++    int depth = 0;
++    bool has_words = false;
++    for (char c : text) {
++        if (c == '<' || c == '[' || c == '(') {
++            depth++;
++        } else if ((c == '>' || c == ']' || c == ')') && depth > 0) {
++            depth--;
++        } else if (depth == 0 && (static_cast<unsigned char>(c) >= 0x80 || isalnum(static_cast<unsigned char>(c)))) {
++            has_words = true;
++        }
++    }
++    if (!has_words) return true;
++
 +    std::string lower;  // letters, digits and spaces only (UTF-8 kept)
 +    for (char c : text) {
 +        const unsigned char u = static_cast<unsigned char>(c);

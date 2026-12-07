@@ -1,0 +1,76 @@
+diff --git a/include/wifi_station.h b/include/wifi_station.h
+index e1bdae9..980bee4 100644
+--- a/include/wifi_station.h
++++ b/include/wifi_station.h
+@@ -17,6 +17,14 @@ enum class WifiPowerSaveLevel {
+     PERFORMANCE,  // No power saving (WIFI_PS_NONE) - full power
+ };
+ 
++// Kit: what the station last saw, for the USB Wi-Fi test.
++struct WifiSeenAp {
++    std::string ssid;
++    int rssi;
++};
++std::vector<WifiSeenAp> WifiStationLastScan();       // strongest first
++int WifiStationLastDisconnectReason();                // 0 = none yet
++
+ struct WifiApRecord {
+     std::string ssid;
+     std::string password;
+diff --git a/wifi_station.cc b/wifi_station.cc
+index 120886d..231703e 100644
+--- a/wifi_station.cc
++++ b/wifi_station.cc
+@@ -18,6 +18,22 @@
+ #define WIFI_EVENT_SCAN_DONE_BIT BIT2
+ #define MAX_RECONNECT_COUNT 5
+ 
++// Kit: keep the last scan and the last disconnect reason for the USB Wi-Fi test.
++#include <mutex>
++static std::mutex kit_seen_mutex;
++static std::vector<WifiSeenAp> kit_seen;
++static int kit_last_reason = 0;
++
++std::vector<WifiSeenAp> WifiStationLastScan() {
++    std::lock_guard<std::mutex> lock(kit_seen_mutex);
++    return kit_seen;
++}
++
++int WifiStationLastDisconnectReason() {
++    std::lock_guard<std::mutex> lock(kit_seen_mutex);
++    return kit_last_reason;
++}
++
+ WifiStation::WifiStation() {
+     // Create the event group
+     event_group_ = xEventGroupCreate();
+@@ -171,6 +187,18 @@ void WifiStation::HandleScanResult() {
+         return a.rssi > b.rssi;
+     });
+ 
++    {
++        std::lock_guard<std::mutex> lock(kit_seen_mutex);
++        kit_seen.clear();
++        for (int i = 0; i < ap_num && kit_seen.size() < 20; i++) {
++            const char* name = (const char*)ap_records[i].ssid;
++            if (name[0] == 0) continue;
++            bool known = false;
++            for (const auto& seen : kit_seen) known = known || seen.ssid == name;
++            if (!known) kit_seen.push_back({name, ap_records[i].rssi});
++        }
++    }
++
+     auto& ssid_manager = SsidManager::GetInstance();
+     auto ssid_list = ssid_manager.GetSsidList();
+     for (int i = 0; i < ap_num; i++) {
+@@ -324,6 +352,10 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
+         this_->was_connected_ = false;
+         wifi_event_sta_disconnected_t* event = static_cast<wifi_event_sta_disconnected_t*>(event_data);
+         ESP_LOGI(TAG, "WiFi disconnected, reason: %d", event->reason);
++        {
++            std::lock_guard<std::mutex> lock(kit_seen_mutex);
++            kit_last_reason = event->reason;
++        }
+         if (was_connected && this_->on_disconnected_) {
+             this_->on_disconnected_(event->reason);
+         }

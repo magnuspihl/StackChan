@@ -18,6 +18,8 @@ OUT="$HERE/out"
 UPSTREAM_REPO="https://github.com/m5stack/StackChan.git"
 UPSTREAM_COMMIT="eff0d6b5109663faec8f1d98848b4b0e5246bbfc"
 IDF_IMAGE="espressif/idf:v5.5.4"
+# Shown by the web flasher, so you can tell which kit build is on the robot.
+KIT_BUILD="${KIT_BUILD:-$(git -C "$HERE" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 
 mkdir -p "$OUT"
 if [ -n "$SERVER_IP" ]; then
@@ -29,6 +31,7 @@ fi
 docker run --rm \
   -v "$HERE:/kit" \
   -e SERVER_IP="$SERVER_IP" -e UPSTREAM_REPO="$UPSTREAM_REPO" -e UPSTREAM_COMMIT="$UPSTREAM_COMMIT" \
+  -e KIT_BUILD="$KIT_BUILD" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   "$IDF_IMAGE" bash -euo pipefail -c '
     git config --global --add safe.directory "*"
@@ -50,13 +53,16 @@ docker run --rm \
       printf "CONFIG_OTA_URL=\"http://127.0.0.1:9/\"\nCONFIG_STACKCHAN_SERVER_URL=\"http://127.0.0.1:9\"\nCONFIG_KIT_LOCAL_AGENT=y\n# CONFIG_MBEDTLS_HARDWARE_AES is not set\n" \
         > sdkconfig.defaults.local
     fi
+    printf "CONFIG_KIT_BUILD=\"%s\"\n" "$KIT_BUILD" >> sdkconfig.defaults.local
 
     python3 fetch_repos.py
     git -C xiaozhi-esp32 apply /kit/xiaozhi-kit.patch
     # Download the managed components, then fix a crash in the network library
-    # (a plain-http server that hangs up first).
+    # (a plain-http server that hangs up first), and let the Wi-Fi library report
+    # what it last saw (for the Wi-Fi test on the flasher page).
     idf.py reconfigure
     patch -p1 -d managed_components/78__esp-ml307 < /kit/esp-ml307-kit.patch
+    patch -p1 -d managed_components/78__esp-wifi-connect < /kit/esp-wifi-connect-kit.patch
     idf.py build
 
     cp build/bootloader/bootloader.bin build/partition_table/partition-table.bin \
